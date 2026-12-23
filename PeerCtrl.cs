@@ -156,13 +156,13 @@ namespace Pedal.PeerControl
         /// <summary>
         /// Map value01 through the curve and set the target parameter.
         /// Mirrors CTrack::FloatToPVal + UpdateInertia send path from the original.
-        /// MIDI feedback is not sent here: see PollFeedback.
+        /// MIDI feedback is not sent here: see Poll. Returns the target machine.
         /// </summary>
-        public void ApplyValue(float value01, BuzzGUI.Interfaces.IBuzz buzz)
+        public IMachine ApplyValue(float value01, BuzzGUI.Interfaces.IBuzz buzz)
         {
             // Re-resolve fresh every call – IParameter/IMachine references become
             // stale after song reload when ReBuzz recreates these objects.
-            if (!TryGetTarget(buzz, out var machine, out var param)) return;
+            if (!TryGetTarget(buzz, out var machine, out var param)) return null;
 
             int pval = MapToParam(value01, param);
 
@@ -171,6 +171,7 @@ namespace Pedal.PeerControl
                     param.SetValue(tr, pval);
             else
                 param.SetValue(_targetTrack < 0 ? 0 : _targetTrack, pval);
+            return machine;
         }
 
         static bool IsTrackParam(IParameter p) =>
@@ -335,6 +336,7 @@ namespace Pedal.PeerControl
         public float ValueStep     = 0f;
         public bool  Sliding       = false;
         public bool  SlidingFromMidi = false;
+        public bool  PendingSend   = false;   // a glide was cut short, send its end
         public float LastSent      = -1f;
         public bool  Slaved        = false;
 
@@ -500,12 +502,12 @@ namespace Pedal.PeerControl
         {
             if ((uint)track >= MAX_TRACKS) return;
             if (_tracks[track].Slaved) return;
-            if (_tracks[track].TakeOwnWrite(value)) return;
             if (_initialising)
             {
                 _initialising = false;
                 ResolveAllMachines();
             }
+            if (_tracks[track].TakeOwnWrite(value)) return;
             ValueChange(_tracks[track], track, value / 65534.0f);
         }
 
@@ -531,6 +533,8 @@ namespace Pedal.PeerControl
         readonly TrackState[] _tracks = new TrackState[MAX_TRACKS];
         int  _updateCounter;
         int  _samplesAccum;
+        int  _lastPos = -1;
+        int  _lastTickLength;
         bool _initialising = true;
 
         IBuzz Buzz => host?.Machine?.Graph?.Buzz;
@@ -662,8 +666,8 @@ namespace Pedal.PeerControl
                 {
                     st.TrackAssignments.Add(
                         new List<TrackAssignment>(_tracks[t].Assignments));
-                    // Save the current float value as a raw int (0-65534)
-                    st.SavedTrackValues.Add((int)(_tracks[t].ValueCurrent * 65534f + 0.5f));
+                    // Save the value as a raw int (0-65534); during a glide, its end
+                    st.SavedTrackValues.Add((int)(_tracks[t].ValueTarget * 65534f + 0.5f));
                     st.TrackLabels.Add(_tracks[t].CustomLabel ?? "");
                 }
                 return st;
@@ -796,31 +800,27 @@ namespace Pedal.PeerControl
 
         void ValueChange(TrackState ts, int trackIdx, float v01, bool fromMidi = false)
         {
-            ts.ValueTarget = Clamp01(v01);
-
-            if (InertiaOn && host != null)
+            bool sendNow = true;
+            lock (ts)   // Work() may be moving this track's glide on
             {
-                int   spt   = host.MasterInfo?.SamplesPerTick ?? 256;
-                float steps = InertiaLength * spt;
+                ts.ValueTarget = Clamp01(v01);
+                ts.PendingSend = false;
+
+                float steps = InertiaOn ? InertiaLength * (host?.MasterInfo?.SamplesPerTick ?? 256) : 0f;
                 if (steps > 0f)
                 {
-                    ts.ValueStep      = (ts.ValueTarget - ts.ValueCurrent) / steps;
-                    ts.Sliding        = true;
+                    ts.ValueStep       = (ts.ValueTarget - ts.ValueCurrent) / steps;
                     ts.SlidingFromMidi = fromMidi;
+                    ts.Sliding         = true;
+                    sendNow            = false;
                 }
                 else
                 {
                     ts.ValueCurrent = ts.ValueTarget;
                     ts.Sliding      = false;
-                    SendNow(ts);
                 }
             }
-            else
-            {
-                ts.ValueCurrent = ts.ValueTarget;
-                ts.Sliding      = false;
-                SendNow(ts);
-            }
+            if (sendNow) SendNow(ts);
 
             int next = trackIdx + 1;
             if (next < MAX_TRACKS && _tracks[next].Slaved)
@@ -838,37 +838,44 @@ namespace Pedal.PeerControl
 
         void StopInertia(TrackState ts)
         {
-            ts.Sliding      = false;
-            ts.ValueCurrent = ts.ValueTarget;
+            lock (ts)
+            {
+                if (!ts.Sliding) return;
+                ts.Sliding      = false;
+                ts.ValueCurrent = ts.ValueTarget;
+                ts.PendingSend  = true;   // the end position still has to go out
+            }
         }
 
         void UpdateInertia(TrackState ts, int numSamples)
         {
-            bool shouldSend = false;
-
-            if (ts.Sliding)
+            float v;
+            lock (ts)
             {
-                ts.ValueCurrent += ts.ValueStep * numSamples;
+                if (ts.Sliding)
+                {
+                    ts.ValueCurrent = Clamp01(ts.ValueCurrent + ts.ValueStep * numSamples);
+                    if (ts.ValueStep == 0f
+                        || (ts.ValueStep > 0f && ts.ValueCurrent >= ts.ValueTarget)
+                        || (ts.ValueStep < 0f && ts.ValueCurrent <= ts.ValueTarget))
+                        StopInertia(ts);
+                }
+                else if (!ts.PendingSend) return;
 
-                bool overshot = (ts.ValueStep > 0f && ts.ValueCurrent >= ts.ValueTarget)
-                             || (ts.ValueStep < 0f && ts.ValueCurrent <= ts.ValueTarget);
-                if (overshot) StopInertia(ts);
-
-                ts.ValueCurrent = Clamp01(ts.ValueCurrent);
-                shouldSend      = true;
+                ts.PendingSend = false;
+                ts.LastSent    = v = ts.ValueCurrent;
             }
-            else if (ts.ValueCurrent != ts.LastSent)
+
+            // SendControlChanges makes the target take the value in this block.
+            // Without it a glide would move in steps of a whole tick.
+            var buzz = Buzz;
+            try
             {
-                shouldSend = true;
+                for (int i = 0; i < ts.Assignments.Count; i++)
+                    ts.Assignments[i]?.ApplyValue(v, buzz)?.SendControlChanges();
             }
-
-            if (shouldSend && !_initialising)
-            {
-                var buzz = Buzz;
-                foreach (var a in ts.Assignments)
-                    a.ApplyValue(ts.ValueCurrent, buzz);
-                ts.LastSent = ts.ValueCurrent;
-            }
+            // The dialog removed an assignment just now
+            catch (ArgumentOutOfRangeException) { }
         }
 
         static float Clamp01(float v) => v < 0f ? 0f : v > 1f ? 1f : v;
@@ -932,23 +939,44 @@ namespace Pedal.PeerControl
             catch { }
         }
 
-        public bool Work(Sample[] output, int n, WorkModes mode)
+        /// <summary>
+        /// The void, no-argument form makes this a control machine: ReBuzz runs
+        /// it for every block of audio, before the other machines, whether or not
+        /// it is connected to anything. (Until v1.5.7 it used the generator form,
+        /// which only runs when connected to the Master, so Inertia did nothing.)
+        /// </summary>
+        public void Work()
         {
-            _samplesAccum  += n;
+            var mi = host?.MasterInfo;
+            if (mi == null) return;
+
+            // This form isn't told the block size: work out the time since the
+            // previous block from the position in the tick.
+            int pos     = mi.PosInTick;
+            int elapsed = 0;
+            bool newTick = false;
+            if (_lastPos >= 0)
+            {
+                elapsed = pos - _lastPos;
+                newTick = elapsed <= 0;
+                if (newTick) elapsed += _lastTickLength;
+            }
+            _lastPos        = pos;
+            _lastTickLength = mi.SamplesPerTick;
+
+            _samplesAccum += Math.Max(0, elapsed);
             _updateCounter++;
 
-            // Sub-tick inertia updates (mirrors original MDKWork behaviour)
-            if (SendFreq != 0 && _updateCounter >= SendFreq)
+            // SendFreq: every so many blocks, 0 = once per tick
+            if (SendFreq > 0 ? _updateCounter >= SendFreq : newTick)
             {
-                int numTracks = host?.Machine?.TrackCount ?? 0;
+                int numTracks = host.Machine?.TrackCount ?? 0;
                 for (int t = 0; t < numTracks && t < MAX_TRACKS; t++)
                     UpdateInertia(_tracks[t], _samplesAccum);
 
                 _samplesAccum  = 0;
                 _updateCounter = 0;
             }
-
-            return false;   // control machine – no audio output
         }
 
         // =====================================================================
@@ -1009,7 +1037,7 @@ namespace Pedal.PeerControl
                 {
                     try
                     {
-                        int pval = (int)(ts.ValueCurrent * 65534.0f + 0.5f);
+                        int pval = (int)(ts.ValueTarget * 65534.0f + 0.5f);
                         pval = Math.Max(0, Math.Min(65534, pval));
                         // Group 2 = track params; Value is the last param in track group
                         var machine = host?.Machine;
@@ -1017,6 +1045,9 @@ namespace Pedal.PeerControl
                         {
                             var trackGroup = machine.ParameterGroups[2];
                             var valueParam = trackGroup?.Parameters?.LastOrDefault();
+                            // It is applied already (or gliding there): don't
+                            // start again when ReBuzz hands it back
+                            ts.NoteOwnWrite(pval);
                             valueParam?.SetValue(t, pval);
                         }
                     }
@@ -1088,7 +1119,7 @@ namespace Pedal.PeerControl
         void ShowAbout()
         {
             MessageBox.Show(
-                "Pedal Peer Control v1.5.6\n" +
+                "Pedal Peer Control v1.5.7\n" +
                 "Based on BTDSys PeerCtrl © 2002–2008 Ed Powley (BTDSys)\n\n" +
                 "ReBuzz C# managed machine port.",
                 "Pedal Peer Control",

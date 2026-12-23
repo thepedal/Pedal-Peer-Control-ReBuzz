@@ -173,8 +173,9 @@ console.
 ## Inertia
 
 When **Inertia** is non-zero, every value change is interpolated over
-`Inertia / 10` ticks. The interpolation step is recalculated per
-`Work()` call using the host's `SamplesPerTick`.
+`Inertia / 10` ticks, using the host's `SamplesPerTick`. Peer Control
+doesn't need to be connected to anything for this (v1.5.7; in earlier
+versions Inertia only worked with a connection to the Master).
 
 Setting **Inertia = 0** in a pattern immediately snaps all tracks to
 their target values.
