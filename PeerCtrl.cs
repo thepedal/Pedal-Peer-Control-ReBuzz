@@ -129,9 +129,6 @@ namespace Pedal.PeerControl
         // Written by the threads that apply values (audio, MIDI, UI) and read by
         // the feedback timer; each field is a single atomic read or write.
 
-        /// <summary>The last position this assignment applied, and the parameter value it gave.</summary>
-        sealed class Applied { public float Value01; public int ParamValue; }
-        volatile Applied _applied;
         volatile int     _lastCc     = -1;   // position the controller shows, -1 = unknown
         long             _lastMidiIn = long.MinValue / 2;
         long             _lastSentAt = long.MinValue / 2;
@@ -168,7 +165,6 @@ namespace Pedal.PeerControl
             if (!TryGetTarget(buzz, out var machine, out var param)) return;
 
             int pval = MapToParam(value01, param);
-            _applied = new Applied { Value01 = value01, ParamValue = pval };
 
             if (_targetTrack < 0 && IsTrackParam(param))
                 for (int tr = 0; tr < machine.TrackCount; tr++)
@@ -205,23 +201,28 @@ namespace Pedal.PeerControl
             _midiFeedback && cc == _lastCc &&
             Environment.TickCount64 - System.Threading.Volatile.Read(ref _lastSentAt) < LoopbackMs;
 
-        /// <summary>
-        /// Called by the feedback timer. Compares the controller's position with
-        /// the target parameter as it is now, whoever changed it (this machine,
-        /// the target's own slider, a pattern, a preset), and sends a CC when
-        /// they differ.
-        /// </summary>
-        public void PollFeedback(IBuzz buzz, bool slidingFromMidi)
-        {
-            int ctrl = _midiController, chan = _midiChannel;
-            if (!_midiFeedback || ctrl < 0 || chan == 0)
-            {
-                _lastCc = -1;   // send the position again when feedback is switched on
-                return;
-            }
+        /// <summary>True if this assignment has a target parameter chosen.</summary>
+        [System.Xml.Serialization.XmlIgnore]
+        public bool HasTarget => !string.IsNullOrEmpty(_machineName) && _paramIndex >= 0;
 
+        /// <summary>
+        /// Called by the feedback timer. Looks at the target parameter as it is
+        /// now, whoever changed it (this machine, the target's own slider, a
+        /// pattern, a preset).
+        /// If something else moved it and 'follow' is given, that is called with
+        /// the Value (0-65534) that matches. Then, with Feedback on, a CC is sent
+        /// if the controller shows another position.
+        /// </summary>
+        public void Poll(IBuzz buzz, TrackState ts, Action<int> follow)
+        {
+            int  ctrl = _midiController, chan = _midiChannel;
+            bool feedback = _midiFeedback && ctrl >= 0 && chan != 0;
+            if (!feedback) _lastCc = -1;   // send the position again when it is switched on
+            if (!feedback && follow == null) return;
+
+            // A knob is being turned, or a glide it started is still running
             if (!_midiIncDec &&
-                (slidingFromMidi ||
+                ((ts.Sliding && ts.SlidingFromMidi) ||
                  Environment.TickCount64 - System.Threading.Volatile.Read(ref _lastMidiIn) < MidiHoldMs))
                 return;
 
@@ -229,27 +230,69 @@ namespace Pedal.PeerControl
             int pval = param.GetValue(_targetTrack < 0 ? 0 : _targetTrack);
             if (pval < param.MinValue || pval > param.MaxValue) return;
 
-            int cc;
-            var applied = _applied;
-            if (applied != null && applied.ParamValue == pval)
-            {
-                // The parameter is where this machine put it: show that position
-                // exactly (a coarse parameter covers several CC values).
+            bool matches = MapToParam(ts.ValueCurrent, param) == pval;
+            if (matches)
                 _mismatch = false;
-                cc = Math.Max(0, Math.Min(127, (int)(applied.Value01 * 127f + 0.5f)));
-            }
             else
             {
                 // Something else moved the parameter. Wait for a second look, so a
                 // value caught halfway through ApplyValue isn't taken for one.
                 if (!_mismatch) { _mismatch = true; return; }
-                cc = FindCc(pval, param, _lastCc);
+                if (follow != null)
+                {
+                    follow(FindValue(pval, param, (int)(ts.ValueCurrent * 65534f + 0.5f)));
+                    matches = MapToParam(ts.ValueCurrent, param) == pval;
+                }
             }
+
+            if (!feedback) return;
+
+            // Where Value matches, show it exactly (a coarse parameter covers
+            // several CC values).
+            int cc = matches
+                ? Math.Max(0, Math.Min(127, (int)(ts.ValueCurrent * 127f + 0.5f)))
+                : FindCc(pval, param, _lastCc);
 
             if (cc == _lastCc) return;
             _lastCc = cc;
             System.Threading.Volatile.Write(ref _lastSentAt, Environment.TickCount64);
             MidiOutputHelper.Send(buzz, ctrl, chan, cc);
+        }
+
+        /// <summary>
+        /// The Value (0-65534) that the curve maps to pval, or comes closest.
+        /// An end stop is preferred, then the middle of the range that gives
+        /// pval; if the curve reaches it in several places, the one nearest to
+        /// 'current'.
+        /// </summary>
+        int FindValue(int pval, IParameter param, int current)
+        {
+            int best = current, bestErr = int.MaxValue, bestDist = int.MaxValue;
+            void Try(int raw)
+            {
+                raw = Math.Max(0, Math.Min(65534, raw));
+                int err  = Math.Abs(MapToParam(raw / 65534f, param) - pval);
+                int dist = Math.Abs(raw - current);
+                if (err < bestErr || (err == bestErr && dist < bestDist))
+                { best = raw; bestErr = err; bestDist = dist; }
+            }
+
+            Try(0);
+            Try(65534);
+            if (bestErr == 0) return best;
+
+            // Solve each straight piece of the curve for the middle of pval's step
+            double y = (pval - param.MinValue + 0.5) * 65535.0 / (param.MaxValue + 1.0 - param.MinValue);
+            var pts = (Mapping ?? new EnvData()).GetPoints();
+            for (int i = 0; i + 1 < pts.Count; i++)
+            {
+                double x0 = pts[i].X, y0 = pts[i].Y, x1 = pts[i + 1].X, y1 = pts[i + 1].Y;
+                double t  = y1 == y0 ? 0.5 : Math.Max(0.0, Math.Min(1.0, (y - y0) / (y1 - y0)));
+                int raw   = (int)Math.Round((x0 + t * (x1 - x0)) * 65534.0 / 65535.0);
+                Try(raw);
+                if (bestErr != 0) { Try(raw - 1); Try(raw + 1); }
+            }
+            return best;
         }
 
         /// <summary>
@@ -294,6 +337,31 @@ namespace Pedal.PeerControl
         public bool  SlidingFromMidi = false;
         public float LastSent      = -1f;
         public bool  Slaved        = false;
+
+        // Values written to our own Value slider to follow the target (v1.5.6).
+        // ReBuzz hands them back through SetValue up to a tick later; applying
+        // them then would pull the target back to where it was.
+        int  _own0 = -1, _own1 = -1;
+        long _ownAt;
+        const int OwnWriteMs = 1000;
+
+        public void NoteOwnWrite(int raw)
+        {
+            lock (this) { _own1 = _own0; _own0 = raw; _ownAt = Environment.TickCount64; }
+        }
+
+        /// <summary>True (once) if this value is only our own write coming back.</summary>
+        public bool TakeOwnWrite(int raw)
+        {
+            lock (this)
+            {
+                bool recent = Environment.TickCount64 - _ownAt < OwnWriteMs;
+                if (recent && raw == _own1 && raw != _own0) { _own1 = -1; return true; }
+                bool own = recent && raw == _own0;
+                _own0 = _own1 = -1;
+                return own;
+            }
+        }
 
         public List<TrackAssignment> Assignments = new List<TrackAssignment>();
 
@@ -432,6 +500,7 @@ namespace Pedal.PeerControl
         {
             if ((uint)track >= MAX_TRACKS) return;
             if (_tracks[track].Slaved) return;
+            if (_tracks[track].TakeOwnWrite(value)) return;
             if (_initialising)
             {
                 _initialising = false;
@@ -513,13 +582,47 @@ namespace Pedal.PeerControl
                 for (int t = 0; t < numTracks && t < MAX_TRACKS; t++)
                 {
                     var ts = _tracks[t];
+
+                    // Value can follow the target only if there is exactly one, and
+                    // not while it is gliding, mirrored by the next track, or being
+                    // edited in the settings dialog.
+                    int targets = 0;
+                    for (int i = 0; i < ts.Assignments.Count; i++)
+                        if (ts.Assignments[i]?.HasTarget == true) targets++;
+                    bool canFollow = targets == 1 && !ts.Sliding && !ts.Slaved
+                                  && !(t + 1 < MAX_TRACKS && _tracks[t + 1].Slaved)
+                                  && _settingsWindow == null;
+
+                    int track = t;
                     for (int i = 0; i < ts.Assignments.Count && !_disposed; i++)
-                        ts.Assignments[i]?.PollFeedback(buzz, ts.Sliding && ts.SlidingFromMidi);
+                    {
+                        var a = ts.Assignments[i];
+                        if (a == null) continue;
+                        a.Poll(buzz, ts, canFollow && a.HasTarget
+                            ? raw => FollowTarget(ts, track, raw) : (Action<int>)null);
+                    }
                 }
             }
             // The song or the assignment list changed underneath: try again next time
             catch (Exception) { }
             finally { System.Threading.Volatile.Write(ref _polling, 0); }
+        }
+
+        /// <summary>
+        /// Move this track's Value to match its target, without applying it to
+        /// the target again. The song then reloads as it was left (v1.5.6).
+        /// </summary>
+        void FollowTarget(TrackState ts, int track, int raw)
+        {
+            float v = raw / 65534.0f;
+            if (ts.ValueCurrent == v) return;
+            ts.ValueCurrent = ts.ValueTarget = ts.LastSent = v;
+            ts.NoteOwnWrite(raw);
+
+            // Bit 16 tells ReBuzz not to record this as a slider move
+            var groups = host?.Machine?.ParameterGroups;
+            if (groups != null && groups.Count > 2)
+                groups[2].Parameters.LastOrDefault()?.SetValue(track | (1 << 16), raw);
         }
 
         /// <summary>Called by ReBuzz when the machine is deleted or the song closes.</summary>
@@ -985,7 +1088,7 @@ namespace Pedal.PeerControl
         void ShowAbout()
         {
             MessageBox.Show(
-                "Pedal Peer Control v1.5.5\n" +
+                "Pedal Peer Control v1.5.6\n" +
                 "Based on BTDSys PeerCtrl © 2002–2008 Ed Powley (BTDSys)\n\n" +
                 "ReBuzz C# managed machine port.",
                 "Pedal Peer Control",

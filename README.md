@@ -135,6 +135,19 @@ The default mapping is linear: `Value=0 → 0%` of parameter range,
 `Value=65534 → 100%`. The curve is always drawn, including for a
 mapping that has never been edited (v1.5.3).
 
+### Value follows the target
+
+If a track has exactly one assignment, its **Value** moves along when the
+target parameter is changed some other way: by its own slider, a pattern
+or a preset (v1.5.6). A saved song then reloads as you left it, instead
+of the target jumping back to an older Value.
+
+Value stays put on tracks with several assignments (it can't match them
+all), on slaved tracks and the track they mirror, during an Inertia
+glide, and while Assignment Settings is open. If the mapping curve can't
+reach the target's value, Value goes to the closest point. The move is
+not recorded into patterns.
+
 ### MIDI Feedback
 
 Enable **Feedback** on an assignment to keep the hardware in step with
@@ -144,8 +157,7 @@ slider, a pattern or a preset (v1.5.5; earlier versions only reacted to
 Peer Control's own Value). Positions are also sent when a song loads.
 
 While you turn a knob nothing is sent back to it, so it doesn't fight
-your hand. Moving the target's own slider updates the controller but not
-Peer Control's Value slider.
+your hand.
 
 Feedback goes to **all** MIDI outputs. Outputs ticked in ReBuzz's
 preferences are sent through ReBuzz; the others are opened by Peer
