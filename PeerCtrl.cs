@@ -125,28 +125,27 @@ namespace Pedal.PeerControl
                         ? $"{_machineName} / {ResolvedParam.Name}"
                         : $"{_machineName} / {ResolvedParam.Name} [tr {_targetTrack}]";
 
-        /// <summary>
-        /// Map value01 through the curve and set the target parameter.
-        /// Mirrors CTrack::FloatToPVal + UpdateInertia send path from the original.
-        /// </summary>
-        // Track last sent feedback CC value (0-127, -1 = never sent) to avoid
-        // flooding the controller with identical values
-        [System.Xml.Serialization.XmlIgnore]
-        public int LastFeedbackSent { get; set; } = -1;
+        // ── MIDI feedback state (runtime only, v1.5.5) ────────────────────────
+        // Written by the threads that apply values (audio, MIDI, UI) and read by
+        // the feedback timer; each field is a single atomic read or write.
 
-        public void ApplyValue(float value01, BuzzGUI.Interfaces.IBuzz buzz, bool sendFeedback = true)
+        /// <summary>The last position this assignment applied, and the parameter value it gave.</summary>
+        sealed class Applied { public float Value01; public int ParamValue; }
+        volatile Applied _applied;
+        volatile int     _lastCc     = -1;   // position the controller shows, -1 = unknown
+        long             _lastMidiIn = long.MinValue / 2;
+        long             _lastSentAt = long.MinValue / 2;
+        bool             _mismatch;          // feedback timer only
+
+        // While a knob is being turned, nothing is sent to it: an echo of a
+        // slightly older position would pull the knob back.
+        const int MidiHoldMs = 250;
+        // A port that loops back into ReBuzz returns what was just sent.
+        const int LoopbackMs = 150;
+
+        /// <summary>Map a 0..1 position through the curve to a value of the target parameter.</summary>
+        int MapToParam(float value01, IParameter param)
         {
-            if (string.IsNullOrEmpty(_machineName) || _paramIndex < 0 || buzz == null) return;
-
-            // Re-resolve fresh every call – IParameter/IMachine references become
-            // stale after song reload when ReBuzz recreates these objects.
-            var machine = PeerCtrlMachine.FindMachine(buzz, _machineName);
-            if (machine == null) return;
-
-            var allp = PeerCtrlMachine.GetAllParams(machine);
-            if (_paramIndex >= allp.Count) return;
-            var param = allp[_paramIndex];
-
             float mappedY = Mapping != null ? Mapping.Evaluate(value01 * 65535f) : value01 * 65535f;
             // mappedY is in [0,65535]: 0 = param min, 65535 = param max
             float f = mappedY / 65535f;
@@ -154,28 +153,128 @@ namespace Pedal.PeerControl
             int min  = param.MinValue;
             int max  = param.MaxValue + 1;
             int pval = (int)(f * (max - min) + min);
-            pval = Math.Max(min, Math.Min(max - 1, pval));
+            return Math.Max(min, Math.Min(max - 1, pval));
+        }
 
-            bool isTrackParam =
-                param.Group != null &&
-                param.Group.Type == ParameterGroupType.Track;
+        /// <summary>
+        /// Map value01 through the curve and set the target parameter.
+        /// Mirrors CTrack::FloatToPVal + UpdateInertia send path from the original.
+        /// MIDI feedback is not sent here: see PollFeedback.
+        /// </summary>
+        public void ApplyValue(float value01, BuzzGUI.Interfaces.IBuzz buzz)
+        {
+            // Re-resolve fresh every call – IParameter/IMachine references become
+            // stale after song reload when ReBuzz recreates these objects.
+            if (!TryGetTarget(buzz, out var machine, out var param)) return;
 
-            if (_targetTrack < 0 && isTrackParam)
+            int pval = MapToParam(value01, param);
+            _applied = new Applied { Value01 = value01, ParamValue = pval };
+
+            if (_targetTrack < 0 && IsTrackParam(param))
                 for (int tr = 0; tr < machine.TrackCount; tr++)
                     param.SetValue(tr, pval);
             else
                 param.SetValue(_targetTrack < 0 ? 0 : _targetTrack, pval);
+        }
 
-            // MIDI feedback – only when requested and value has actually changed
-            if (sendFeedback && _midiFeedback && _midiController >= 0 && _midiChannel != 0)
+        static bool IsTrackParam(IParameter p) =>
+            p.Group != null && p.Group.Type == ParameterGroupType.Track;
+
+        bool TryGetTarget(IBuzz buzz, out IMachine machine, out IParameter param)
+        {
+            machine = null;
+            param   = null;
+            if (string.IsNullOrEmpty(_machineName) || _paramIndex < 0 || buzz == null) return false;
+            machine = PeerCtrlMachine.FindMachine(buzz, _machineName);
+            if (machine == null) return false;
+            var allp = PeerCtrlMachine.GetAllParams(machine);
+            if (_paramIndex >= allp.Count) return false;
+            param = allp[_paramIndex];
+            return true;
+        }
+
+        /// <summary>The controller moved to this position (absolute CC).</summary>
+        public void NoteMidiIn(int cc)
+        {
+            _lastCc = cc;
+            System.Threading.Volatile.Write(ref _lastMidiIn, Environment.TickCount64);
+        }
+
+        /// <summary>True if this CC is only our own feedback coming back in.</summary>
+        public bool IsLoopback(int cc) =>
+            _midiFeedback && cc == _lastCc &&
+            Environment.TickCount64 - System.Threading.Volatile.Read(ref _lastSentAt) < LoopbackMs;
+
+        /// <summary>
+        /// Called by the feedback timer. Compares the controller's position with
+        /// the target parameter as it is now, whoever changed it (this machine,
+        /// the target's own slider, a pattern, a preset), and sends a CC when
+        /// they differ.
+        /// </summary>
+        public void PollFeedback(IBuzz buzz, bool slidingFromMidi)
+        {
+            int ctrl = _midiController, chan = _midiChannel;
+            if (!_midiFeedback || ctrl < 0 || chan == 0)
             {
-                int ccVal = Math.Max(0, Math.Min(127, (int)(value01 * 127f + 0.5f)));
-                if (ccVal != LastFeedbackSent)
-                {
-                    LastFeedbackSent = ccVal;
-                    MidiOutputHelper.Send(_midiController, _midiChannel, ccVal);
-                }
+                _lastCc = -1;   // send the position again when feedback is switched on
+                return;
             }
+
+            if (!_midiIncDec &&
+                (slidingFromMidi ||
+                 Environment.TickCount64 - System.Threading.Volatile.Read(ref _lastMidiIn) < MidiHoldMs))
+                return;
+
+            if (!TryGetTarget(buzz, out _, out var param)) return;
+            int pval = param.GetValue(_targetTrack < 0 ? 0 : _targetTrack);
+            if (pval < param.MinValue || pval > param.MaxValue) return;
+
+            int cc;
+            var applied = _applied;
+            if (applied != null && applied.ParamValue == pval)
+            {
+                // The parameter is where this machine put it: show that position
+                // exactly (a coarse parameter covers several CC values).
+                _mismatch = false;
+                cc = Math.Max(0, Math.Min(127, (int)(applied.Value01 * 127f + 0.5f)));
+            }
+            else
+            {
+                // Something else moved the parameter. Wait for a second look, so a
+                // value caught halfway through ApplyValue isn't taken for one.
+                if (!_mismatch) { _mismatch = true; return; }
+                cc = FindCc(pval, param, _lastCc);
+            }
+
+            if (cc == _lastCc) return;
+            _lastCc = cc;
+            System.Threading.Volatile.Write(ref _lastSentAt, Environment.TickCount64);
+            MidiOutputHelper.Send(buzz, ctrl, chan, cc);
+        }
+
+        /// <summary>
+        /// The controller position (0-127) whose mapped value is pval, or comes
+        /// closest. Tries all 128, so it works for any curve. If a curve reaches
+        /// the value in several places, the one nearest to 'current' is used.
+        /// </summary>
+        int FindCc(int pval, IParameter param, int current)
+        {
+            int best = 0, bestErr = int.MaxValue, bestDist = int.MaxValue;
+            for (int cc = 0; cc < 128; cc++)
+            {
+                int err  = Math.Abs(MapToParam(cc / 127f, param) - pval);
+                int dist = current < 0 ? 0 : Math.Abs(cc - current);
+                if (err < bestErr || (err == bestErr && dist < bestDist))
+                { best = cc; bestErr = err; bestDist = dist; }
+            }
+
+            // Several neighbouring positions can give the same value. Use the
+            // middle one, or the end stop if they include it.
+            int v = MapToParam(best / 127f, param), lo = best, hi = best;
+            while (lo > 0   && MapToParam((lo - 1) / 127f, param) == v) lo--;
+            while (hi < 127 && MapToParam((hi + 1) / 127f, param) == v) hi++;
+            if (lo == 0 && hi == 127) return best;
+            return lo == 0 ? 0 : hi == 127 ? 127 : (lo + hi) / 2;
         }
 
         public event PropertyChangedEventHandler PropertyChanged;
@@ -276,7 +375,7 @@ namespace Pedal.PeerControl
         MaxTracks   = PeerCtrlMachine.MAX_TRACKS,
         InputCount  = 0,
         OutputCount = 0)]
-    public class PeerCtrlMachine : IBuzzMachine, INotifyPropertyChanged
+    public class PeerCtrlMachine : IBuzzMachine, INotifyPropertyChanged, IDisposable
     {
         public const int MAX_TRACKS = 64;
 
@@ -376,6 +475,58 @@ namespace Pedal.PeerControl
             this.host = host;
             for (int i = 0; i < MAX_TRACKS; i++)
                 _tracks[i] = new TrackState();
+
+            // A timer, not Work(): ReBuzz only calls Work() on machines that are
+            // connected to the Master, and a control machine normally isn't.
+            // The weak reference lets an abandoned machine be collected.
+            var self = new WeakReference<PeerCtrlMachine>(this);
+            System.Threading.Timer timer = null;
+            timer = new System.Threading.Timer(_ =>
+            {
+                if (self.TryGetTarget(out var m)) m.PollFeedback();
+                else timer?.Dispose();
+            });
+            _feedbackTimer = timer;
+            timer.Change(FeedbackPollMs, FeedbackPollMs);
+        }
+
+        // =====================================================================
+        // MIDI feedback (v1.5.5)
+        // =====================================================================
+
+        const int FeedbackPollMs = 30;
+        readonly System.Threading.Timer _feedbackTimer;
+        int           _polling;
+        volatile bool _disposed;
+
+        void PollFeedback()
+        {
+            // Skip a turn if the previous one is still busy (slow MIDI port)
+            if (_disposed || System.Threading.Interlocked.Exchange(ref _polling, 1) != 0) return;
+            try
+            {
+                var buzz    = Buzz;
+                var machine = host?.Machine;
+                if (buzz == null || machine == null) return;
+
+                int numTracks = machine.TrackCount;
+                for (int t = 0; t < numTracks && t < MAX_TRACKS; t++)
+                {
+                    var ts = _tracks[t];
+                    for (int i = 0; i < ts.Assignments.Count && !_disposed; i++)
+                        ts.Assignments[i]?.PollFeedback(buzz, ts.Sliding && ts.SlidingFromMidi);
+                }
+            }
+            // The song or the assignment list changed underneath: try again next time
+            catch (Exception) { }
+            finally { System.Threading.Volatile.Write(ref _polling, 0); }
+        }
+
+        /// <summary>Called by ReBuzz when the machine is deleted or the song closes.</summary>
+        public void Dispose()
+        {
+            _disposed = true;
+            _feedbackTimer?.Dispose();
         }
 
         // =====================================================================
@@ -438,8 +589,7 @@ namespace Pedal.PeerControl
                         _tracks[t].ValueCurrent = _tracks[t].ValueTarget = v;
                     }
                 }
-                _initialising       = false;
-                _feedbackSentOnLoad = false;
+                _initialising = false;
                 ResolveAllMachines();
             }
         }
@@ -559,14 +709,14 @@ namespace Pedal.PeerControl
                 {
                     ts.ValueCurrent = ts.ValueTarget;
                     ts.Sliding      = false;
-                    SendNow(ts, fromMidi);
+                    SendNow(ts);
                 }
             }
             else
             {
                 ts.ValueCurrent = ts.ValueTarget;
                 ts.Sliding      = false;
-                SendNow(ts, fromMidi);
+                SendNow(ts);
             }
 
             int next = trackIdx + 1;
@@ -574,12 +724,12 @@ namespace Pedal.PeerControl
                 ValueChange(_tracks[next], next, v01, fromMidi);
         }
 
-        void SendNow(TrackState ts, bool fromMidi = false)
+        void SendNow(TrackState ts)
         {
             ts.ValueCurrent = Clamp01(ts.ValueCurrent);
             var buzz = Buzz;
             foreach (var a in ts.Assignments)
-                a.ApplyValue(ts.ValueCurrent, buzz, sendFeedback: !fromMidi);
+                a.ApplyValue(ts.ValueCurrent, buzz);
             ts.LastSent = ts.ValueCurrent;
         }
 
@@ -613,7 +763,7 @@ namespace Pedal.PeerControl
             {
                 var buzz = Buzz;
                 foreach (var a in ts.Assignments)
-                    a.ApplyValue(ts.ValueCurrent, buzz, sendFeedback: !ts.SlidingFromMidi);
+                    a.ApplyValue(ts.ValueCurrent, buzz);
                 ts.LastSent = ts.ValueCurrent;
             }
         }
@@ -623,8 +773,6 @@ namespace Pedal.PeerControl
         // =====================================================================
         // IBuzzMachine – Tick / Work
         // =====================================================================
-
-        bool _feedbackSentOnLoad = false;
 
         public void Tick()
         {
@@ -639,30 +787,6 @@ namespace Pedal.PeerControl
                     ts.Assignments.Any(a => a.ResolvedParam == null && !string.IsNullOrEmpty(a.MachineName)));
                 if (anyUnresolved)
                     ResolveAllMachines();
-            }
-
-            // On the first tick after song load, send feedback from the SAVED
-            // ValueCurrent (restored from MachineState) BEFORE SyncFromParamValues
-            // can overwrite it with whatever the physical controller is sending.
-            if (!_feedbackSentOnLoad)
-            {
-                _feedbackSentOnLoad = true;
-                int numTracks = host?.Machine?.TrackCount ?? 0;
-                for (int t = 0; t < numTracks && t < MAX_TRACKS; t++)
-                {
-                    var ts = _tracks[t];
-                    // Send feedback for each assignment using the restored saved value
-                    foreach (var a in ts.Assignments)
-                    {
-                        if (a.MidiFeedback && a.MidiController >= 0 && a.MidiChannel != 0)
-                        {
-                            int ccVal = Math.Max(0, Math.Min(127,
-                                (int)(ts.ValueCurrent * 127f + 0.5f)));
-                            a.LastFeedbackSent = ccVal;
-                            MidiOutputHelper.Send(a.MidiController, a.MidiChannel, ccVal);
-                        }
-                    }
-                }
             }
 
             SyncFromParamValues();
@@ -769,6 +893,8 @@ namespace Pedal.PeerControl
                     }
                     else if (ctrl == a.MidiController)
                     {
+                        if (a.IsLoopback(value)) continue;
+                        a.NoteMidiIn(value);
                         ValueChange(ts, t, value / 127.0f, fromMidi: true);
                         handled = true;
                     }
@@ -859,7 +985,7 @@ namespace Pedal.PeerControl
         void ShowAbout()
         {
             MessageBox.Show(
-                "Pedal Peer Control v1.5.4\n" +
+                "Pedal Peer Control v1.5.5\n" +
                 "Based on BTDSys PeerCtrl © 2002–2008 Ed Powley (BTDSys)\n\n" +
                 "ReBuzz C# managed machine port.",
                 "Pedal Peer Control",
@@ -967,40 +1093,84 @@ namespace Pedal.PeerControl
     {
         static readonly object _lock = new object();
         static readonly Dictionary<int, MidiOut> _outs = new Dictionary<int, MidiOut>();
+        static readonly HashSet<int> _failed = new HashSet<int>();   // already reported
 
-        public static void Send(int controller, int channel, int ccVal)
+        /// <summary>
+        /// Send a CC to every MIDI output. Outputs that are ticked in ReBuzz's
+        /// preferences go through ReBuzz, which already has them open: many
+        /// drivers refuse a second open. The others are opened here.
+        /// </summary>
+        public static void Send(IBuzz buzz, int controller, int channel, int ccVal)
         {
             if (controller < 0 || controller > 127 || channel == 0) return;
             ccVal = Math.Max(0, Math.Min(127, ccVal));
 
-            int numDevices = 0;
-            try { numDevices = MidiOut.NumberOfDevices; } catch { return; }
-
             lock (_lock)
             {
+                var hostDevs = new HashSet<int>();
+                try
+                {
+                    var outs = buzz?.GetMidiOuts();
+                    if (outs != null)
+                        foreach (var o in outs) hostDevs.Add(o.Item1);
+                }
+                catch { }
+
+                foreach (int dev in hostDevs)
+                {
+                    // Release our own handle if the output was ticked later on
+                    Close(dev);
+                    ForEachChannel(channel, ch =>
+                        buzz.SendMIDIOutput(dev, MakeCC(controller, ccVal, ch)));
+                }
+
+                int numDevices = 0;
+                try { numDevices = MidiOut.NumberOfDevices; }
+                catch (Exception ex) { Report(buzz, -1, ex); }
+
                 for (int dev = 0; dev < numDevices; dev++)
                 {
+                    if (hostDevs.Contains(dev)) continue;
                     try
                     {
                         if (!_outs.TryGetValue(dev, out var midiOut))
                             _outs[dev] = midiOut = new MidiOut(dev);
-
-                        if (channel == 17)
-                            for (int ch = 1; ch <= 16; ch++)
-                                midiOut.Send(MakeCC(controller, ccVal, ch));
-                        else
-                            midiOut.Send(MakeCC(controller, ccVal, channel));
+                        ForEachChannel(channel, ch =>
+                            midiOut.Send(MakeCC(controller, ccVal, ch)));
+                        _failed.Remove(dev);
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        if (_outs.TryGetValue(dev, out var dead))
-                        {
-                            try { dead.Dispose(); } catch { }
-                            _outs.Remove(dev);
-                        }
+                        Close(dev);
+                        Report(buzz, dev, ex);
                     }
                 }
             }
+        }
+
+        static void ForEachChannel(int channel, Action<int> send)
+        {
+            if (channel == 17)
+                for (int ch = 1; ch <= 16; ch++) send(ch);
+            else
+                send(channel);
+        }
+
+        static void Close(int dev)
+        {
+            if (!_outs.TryGetValue(dev, out var m)) return;
+            try { m.Dispose(); } catch { }
+            _outs.Remove(dev);
+        }
+
+        // One line in ReBuzz's debug console per output, until it works again
+        static void Report(IBuzz buzz, int dev, Exception ex)
+        {
+            if (!_failed.Add(dev)) return;
+            string name = "MIDI output";
+            try { if (dev >= 0) name = MidiOut.DeviceInfo(dev).ProductName; } catch { }
+            try { buzz?.DCWriteLine($"Pedal Peer Control: can't send MIDI feedback to {name}: {ex.Message}"); }
+            catch { }
         }
 
         static int MakeCC(int ctrl, int val, int ch) =>

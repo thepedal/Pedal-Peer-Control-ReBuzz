@@ -25,3 +25,4 @@ C:\Program Files\ReBuzz\Gear\Generators\Pedal Peer Control.NET.dll
 C:\Users\lukep\Desktop\projex_2026\ReBuzz_pedal_machines\Pedal Peer Control ReBuzz\pedalpeercontrol\obj\Release\Pedal Peer Control.NET.dll
 C:\Users\lukep\Desktop\projex_2026\ReBuzz_pedal_machines\Pedal Peer Control ReBuzz\pedalpeercontrol\obj\Release\refint\Pedal Peer Control.NET.dll
 C:\Users\lukep\Desktop\projex_2026\ReBuzz_pedal_machines\Pedal Peer Control ReBuzz\pedalpeercontrol\obj\Release\ref\Pedal Peer Control.NET.dll
+C:\Users\lukep\Desktop\projex_2026\ReBuzz_pedal_machines\Pedal Peer Control ReBuzz\pedalpeercontrol\obj\release\PeerCtrl.csproj.Up2Date

@@ -137,14 +137,20 @@ mapping that has never been edited (v1.5.3).
 
 ### MIDI Feedback
 
-Enable **Feedback** on an assignment to send MIDI CC messages back to
-the hardware whenever the parameter value changes. On song reload,
-saved positions are transmitted to all MIDI output devices so controller
-lights snap to the correct positions automatically.
+Enable **Feedback** on an assignment to keep the hardware in step with
+the target parameter. The controller is updated whenever the parameter
+changes, whether from Peer Control's own Value, the target machine's own
+slider, a pattern or a preset (v1.5.5; earlier versions only reacted to
+Peer Control's own Value). Positions are also sent when a song loads.
 
-Feedback is sent to **all** MIDI output devices simultaneously.
-This avoids the need for a device selector and ensures hardware
-connected on any port receives the update.
+While you turn a knob nothing is sent back to it, so it doesn't fight
+your hand. Moving the target's own slider updates the controller but not
+Peer Control's Value slider.
+
+Feedback goes to **all** MIDI outputs. Outputs ticked in ReBuzz's
+preferences are sent through ReBuzz; the others are opened by Peer
+Control. If an output can't be opened, a line appears in ReBuzz's debug
+console.
 
 > **BCR2000 note:** use the BCR2000 in **absolute CC mode** (0–127).
 > The **Inc/Dec** option is for Doepfer Pocket Dial-style endless
