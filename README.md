@@ -170,6 +170,56 @@ console.
 
 ---
 
+## Recording controller moves (v1.6.0)
+
+**Right-click → Record CC Moves** arms the log. It is one switch for the
+whole song: every Peer Control shows the same tick and all of them are
+recorded into the same files. It is saved with the song.
+
+**With the Hard Disk Recorder**, press **Record**, then start the song
+(F5 or F6). The files are saved next to the audio with the same name:
+`song-0001.wav` gets `song-0001.cc.csv`, `.cc.mid` and `.cc.json`. Time
+zero is the first sample of the audio file, so the silence before you
+pressed Play is counted too. **Record Loop** works the same way. The two
+Render buttons are not logged.
+
+**Without it**, a log runs from Play to Stop and is saved in
+`Music\ReBuzz Recordings`.
+
+**Show Last CC Recording...** opens the folder. A line in ReBuzz's debug
+console says how many moves were saved and where.
+
+| File | Contents |
+|------|----------|
+| `.cc.csv` | One row per move and target. First a `start` row for every assignment, with its value when the recording began |
+| `.cc.mid` | The CC messages with the song's tempo, starting positions first. Put it at the same start point as the audio in a DAW |
+| `.cc.json` | What each control does (curve, range, inertia) and the song position and tempo over time |
+
+Columns of the `.cc.csv`:
+
+| Column | Meaning |
+|--------|---------|
+| `time_s`, `sample` | Position in the audio file from which the move is heard |
+| `clock_s` | Real time, for the speed of a gesture. Audio is made one driver buffer at a time, so several quick moves can share a `sample` |
+| `song_tick`, `bpm`, `tpb` | Song position and tempo. The tick is empty while stopped |
+| `event` | `start`, `play`, `stop`, `cc`, or `glide` (a step of an Inertia glide that a controller started) |
+| `channel`, `cc`, `cc_value` | The MIDI message |
+| `peer`, `track`, `value_pct` | The Peer Control, its track (as numbered in Assignment Settings) and the Value asked for |
+| `target`, `target_value`, `target_text` | The parameter, the value it was given, and for `start` rows its text |
+
+Only controllers that are assigned in a Peer Control are recorded. Moves
+made with the mouse or by patterns are not. While recording, the `.cc.csv`
+is saved every 10 seconds. Don't mute every Peer Control during a
+recording: the log takes its timing from them.
+
+If a later ReBuzz changes the Hard Disk Recorder so that it can't be
+followed, the log still runs from Play to Stop.
+
+Songs from earlier versions open unchanged, and songs saved by v1.6.0 open
+in v1.5.7.
+
+---
+
 ## Inertia
 
 When **Inertia** is non-zero, every value change is interpolated over
@@ -206,6 +256,8 @@ Run as Administrator so the post-build step can copy the DLL to
 | File | Purpose |
 |------|---------|
 | `PeerCtrl.cs` | Machine class, track state, data structures, inertia, MIDI |
+| `CcLog.cs` | Recording of controller moves, lined up with the Hard Disk Recorder |
+| `CcFiles.cs` | Writes the `.cc.csv`, `.cc.mid` and `.cc.json` files |
 | `SettingsWindow.xaml` | Placeholder XAML (excluded from compilation) |
 | `SettingsWindow.xaml.cs` | Full code-only settings dialog + `CurveCanvas` + `DarkCombo` |
 | `PeerCtrl.csproj` | .NET 10 / WPF project |

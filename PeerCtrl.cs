@@ -109,6 +109,10 @@ namespace Pedal.PeerControl
 
         public EnvData Mapping { get; set; } = new EnvData();
 
+        // Recording (v1.6.0). Not public, so not serialised.
+        internal volatile int Applied       = int.MinValue;   // last value given to the target
+        internal volatile int LoggedApplied = int.MinValue;
+
         // Runtime – not serialised
         [System.Xml.Serialization.XmlIgnore]
         public IMachine   ResolvedMachine { get; set; }
@@ -171,7 +175,29 @@ namespace Pedal.PeerControl
                     param.SetValue(tr, pval);
             else
                 param.SetValue(_targetTrack < 0 ? 0 : _targetTrack, pval);
+            Applied = pval;
             return machine;
+        }
+
+        /// <summary>The target as it is now, for a recording. False if there is none.</summary>
+        internal bool Describe(IBuzz buzz, ControlInfo c)
+        {
+            if (!TryGetTarget(buzz, out var machine, out var param)) return false;
+            c.Assignment   = this;
+            c.Machine      = machine.Name;
+            c.Parameter    = param.Name;
+            c.TargetTrack  = IsTrackParam(param) ? _targetTrack : -1;
+            c.Channel      = _midiChannel;
+            c.Controller   = _midiController;
+            c.IncDec       = _midiIncDec;
+            c.Min          = param.MinValue;
+            c.Max          = param.MaxValue;
+            c.ValueAtStart = param.GetValue(_targetTrack < 0 ? 0 : _targetTrack);
+            try { c.TextAtStart = param.DescribeValue(c.ValueAtStart) ?? ""; } catch { }
+            var pts = (Mapping ?? new EnvData()).GetPoints();
+            if (pts.Any(p => p.X != p.Y))
+                c.Curve = pts.Select(p => new EnvPoint { X = p.X, Y = p.Y }).ToList();
+            return true;
         }
 
         static bool IsTrackParam(IParameter p) =>
@@ -432,6 +458,11 @@ namespace Pedal.PeerControl
         // Absent in songs saved by earlier versions, which deserialise to an
         // empty list – every track then falls back to the automatic label.
         public List<string> TrackLabels { get; set; } = new List<string>();
+
+        // Record CC Moves is on (v1.6.0). Only written when it is, so a song that
+        // doesn't use it is saved exactly as by v1.5.7; earlier versions skip it.
+        public bool RecordCCs { get; set; } = false;
+        public bool ShouldSerializeRecordCCs() => RecordCCs;
     }
 
     // =========================================================================
@@ -448,6 +479,7 @@ namespace Pedal.PeerControl
     public class PeerCtrlMachine : IBuzzMachine, INotifyPropertyChanged, IDisposable
     {
         public const int MAX_TRACKS = 64;
+        internal const string Version = "1.6.0";
 
         IBuzzMachineHost host;
 
@@ -561,6 +593,7 @@ namespace Pedal.PeerControl
             });
             _feedbackTimer = timer;
             timer.Change(FeedbackPollMs, FeedbackPollMs);
+            CcLog.Register(this);
         }
 
         // =====================================================================
@@ -634,6 +667,7 @@ namespace Pedal.PeerControl
         {
             _disposed = true;
             _feedbackTimer?.Dispose();
+            try { CcLog.Unregister(this); } catch { }
         }
 
         // =====================================================================
@@ -661,6 +695,7 @@ namespace Pedal.PeerControl
                     MidiIncDecAmount = MidiIncDecAmount,
                     SendFreq         = SendFreq,
                     StopOnMute       = StopOnMute,
+                    RecordCCs        = CcLog.Armed,
                 };
                 for (int t = 0; t < MAX_TRACKS; t++)
                 {
@@ -698,6 +733,7 @@ namespace Pedal.PeerControl
                 }
                 _initialising = false;
                 ResolveAllMachines();
+                if (value.RecordCCs) CcLog.SetArmed(true);
             }
         }
 
@@ -850,8 +886,10 @@ namespace Pedal.PeerControl
         void UpdateInertia(TrackState ts, int numSamples)
         {
             float v;
+            bool  fromMidi;
             lock (ts)
             {
+                fromMidi = ts.SlidingFromMidi;
                 if (ts.Sliding)
                 {
                     ts.ValueCurrent = Clamp01(ts.ValueCurrent + ts.ValueStep * numSamples);
@@ -873,6 +911,11 @@ namespace Pedal.PeerControl
             {
                 for (int i = 0; i < ts.Assignments.Count; i++)
                     ts.Assignments[i]?.ApplyValue(v, buzz)?.SendControlChanges();
+
+                if (fromMidi && CcLog.Armed)
+                    for (int i = 0; i < ts.Assignments.Count; i++)
+                        if (ts.Assignments[i]?.HasTarget == true)
+                            CcLog.Glide(host?.Machine?.Name, Array.IndexOf(_tracks, ts), v, ts.Assignments[i]);
             }
             // The dialog removed an assignment just now
             catch (ArgumentOutOfRangeException) { }
@@ -949,6 +992,7 @@ namespace Pedal.PeerControl
         {
             var mi = host?.MasterInfo;
             if (mi == null) return;
+            CcLog.Block(this, mi, Buzz);
 
             // This form isn't told the block size: work out the time since the
             // previous block from the position in the tick.
@@ -991,6 +1035,7 @@ namespace Pedal.PeerControl
 
         public void MidiControlChange(int ctrl, int channel, int value)
         {
+            long arrived = System.Diagnostics.Stopwatch.GetTimestamp();
             MidiCCReceived?.Invoke(ctrl, channel, value);
 
             int numTracks = host?.Machine?.TrackCount ?? 0;
@@ -1052,19 +1097,94 @@ namespace Pedal.PeerControl
                         }
                     }
                     catch { }
+
+                    if (CcLog.Armed) LogMove(arrived, ctrl, channel, value, t);
                 }
             }
+        }
+
+        // =====================================================================
+        // Recording of controller moves (v1.6.0, see CcLog.cs)
+        // =====================================================================
+
+        /// <summary>One row per target that the move reaches: this track's, and those of
+        /// the slaved tracks after it.</summary>
+        void LogMove(long arrived, int ctrl, int channel, int value, int track)
+        {
+            try
+            {
+                string name = host?.Machine?.Name;
+                int t = track;
+                bool any = false;
+                do
+                {
+                    var ts = _tracks[t];
+                    for (int i = 0; i < ts.Assignments.Count; i++)
+                    {
+                        var a = ts.Assignments[i];
+                        if (a?.HasTarget != true) continue;
+                        CcLog.Move(arrived, ctrl, channel, value, name, t, ts.ValueTarget, a);
+                        any = true;
+                    }
+                } while (++t < MAX_TRACKS && _tracks[t].Slaved);
+                if (!any) CcLog.Move(arrived, ctrl, channel, value, name, track, _tracks[track].ValueTarget, null);
+            }
+            // The dialog changed the list just now
+            catch (ArgumentOutOfRangeException) { }
+        }
+
+        /// <summary>Add every assignment that has a target, with its values now. GUI thread.</summary>
+        internal void DescribeControls(List<ControlInfo> list)
+        {
+            var buzz = Buzz;
+            var machine = host?.Machine;
+            if (buzz == null || machine == null) return;
+            int numTracks = machine.TrackCount;
+            for (int t = 0; t < numTracks && t < MAX_TRACKS; t++)
+            {
+                var ts = _tracks[t];
+                foreach (var a in ts.Assignments.ToArray())
+                {
+                    if (a == null) continue;
+                    var c = new ControlInfo
+                    {
+                        Peer = machine.Name, PeerTrack = t, TrackLabel = ts.CustomLabel ?? "",
+                        PeerValue = ts.ValueCurrent, Slaved = ts.Slaved, Inertia = _inertia
+                    };
+                    if (a.Describe(buzz, c)) list.Add(c);
+                }
+            }
+        }
+
+        void ToggleRecording()
+        {
+            CcLog.SetArmed(!CcLog.Armed);
+            try { Buzz?.SetModifiedFlag(); } catch { }
+        }
+
+        void ShowLastRecording()
+        {
+            string f = CcLog.LastFile;
+            if (System.IO.File.Exists(f))
+                System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + f + "\"");
         }
 
         // =====================================================================
         // Context-menu commands
         // =====================================================================
 
-        public IEnumerable<IMenuItem> Commands => new IMenuItem[]
+        // IDs 0 and 1 are as in earlier versions
+        public IEnumerable<IMenuItem> Commands
         {
-            new MenuEntry(0, "Assignment Settings...", OpenSettings),
-            new MenuEntry(1, "About...",               ShowAbout),
-        };
+            get
+            {
+                yield return new MenuEntry(0, "Assignment Settings...", OpenSettings);
+                yield return new MenuEntry(10, "Record CC Moves", ToggleRecording) { IsCheckable = true, IsChecked = CcLog.Armed };
+                if (CcLog.LastFile.Length > 0)
+                    yield return new MenuEntry(11, "Show Last CC Recording...", ShowLastRecording);
+                yield return new MenuEntry(1, "About...", ShowAbout);
+            }
+        }
 
         /// <summary>
         /// Called by ReBuzz when the user clicks a context-menu item,
@@ -1076,6 +1196,8 @@ namespace Pedal.PeerControl
             {
                 case 0: OpenSettings(); break;
                 case 1: ShowAbout();    break;
+                case 10: ToggleRecording();   break;
+                case 11: ShowLastRecording(); break;
             }
         }
 
@@ -1119,7 +1241,7 @@ namespace Pedal.PeerControl
         void ShowAbout()
         {
             MessageBox.Show(
-                "Pedal Peer Control v1.5.7\n" +
+                $"Pedal Peer Control v{Version}\n" +
                 "Based on BTDSys PeerCtrl © 2002–2008 Ed Powley (BTDSys)\n\n" +
                 "ReBuzz C# managed machine port.",
                 "Pedal Peer Control",
